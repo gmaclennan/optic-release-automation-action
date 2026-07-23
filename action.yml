@@ -93,8 +93,17 @@ inputs:
   bump-command: 
     description: 'The command to use to bump the version of the pacakge. It defaults to npm version'
     required: false
-  get-version-command: 
+  get-version-command:
     description: 'The command to use to get the current version of the package. It defaults to npm get pkg version'
+    required: false
+  node-version:
+    description: 'The Node.js version to use for the release. Takes precedence over node-version-file and any version declared by the project. If neither this nor node-version-file is set, the version is resolved from the project (devEngines.runtime, engines.node, .nvmrc or .node-version), falling back to lts/*.'
+    required: false
+  node-version-file:
+    description: 'Path to a file containing the Node.js version to use (e.g. .nvmrc, .node-version or package.json). Ignored when node-version is set.'
+    required: false
+  npm-version:
+    description: 'The npm version to install before releasing (e.g. "10.9.0" or ">=10"). Takes precedence over any version declared by the project. If unset, the version is resolved from the project (devEngines.packageManager or the packageManager field); if the project declares none, the npm bundled with Node is used as-is. In oidc publish-mode, npm is upgraded to >=11.5.1 when the resolved version is lower.'
     required: false
 
 runs:
@@ -103,16 +112,88 @@ runs:
     - name: Checkout the fresh project
       uses: actions/checkout@v7
 
+    - name: Resolve Node.js and npm versions
+      id: resolve-versions
+      shell: bash
+      env:
+        INPUT_NODE_VERSION: ${{ inputs.node-version }}
+        INPUT_NODE_VERSION_FILE: ${{ inputs.node-version-file }}
+        INPUT_NPM_VERSION: ${{ inputs.npm-version }}
+      run: |
+        node_version=""
+        node_version_file=""
+        if [ -n "$INPUT_NODE_VERSION" ]; then
+          node_version="$INPUT_NODE_VERSION"
+        elif [ -n "$INPUT_NODE_VERSION_FILE" ]; then
+          node_version_file="$INPUT_NODE_VERSION_FILE"
+        else
+          if [ -f package.json ]; then
+            node_version="$(jq -r '.devEngines.runtime | if type=="array" then (.[] | select(.name=="node") | .version) else (select(.name=="node") | .version) end' package.json 2>/dev/null | head -n1)"
+            [ "$node_version" = "null" ] && node_version=""
+            if [ -z "$node_version" ]; then
+              node_version="$(jq -r '.engines.node // empty' package.json 2>/dev/null | head -n1)"
+            fi
+          fi
+          if [ -z "$node_version" ] && [ -f .nvmrc ]; then
+            node_version="$(tr -d '[:space:]' < .nvmrc)"
+          fi
+          if [ -z "$node_version" ] && [ -f .node-version ]; then
+            node_version="$(tr -d '[:space:]' < .node-version)"
+          fi
+          [ -z "$node_version" ] && node_version="lts/*"
+        fi
+
+        npm_version=""
+        if [ -n "$INPUT_NPM_VERSION" ]; then
+          npm_version="$INPUT_NPM_VERSION"
+        elif [ -f package.json ]; then
+          npm_version="$(jq -r '.devEngines.packageManager | if type=="array" then (.[] | select(.name=="npm") | .version) else (select(.name=="npm") | .version) end' package.json 2>/dev/null | head -n1)"
+          [ "$npm_version" = "null" ] && npm_version=""
+          if [ -z "$npm_version" ]; then
+            pm="$(jq -r '.packageManager // empty' package.json 2>/dev/null)"
+            case "$pm" in
+              npm@*) npm_version="${pm#npm@}"; npm_version="${npm_version%%+*}" ;;
+            esac
+          fi
+        fi
+
+        echo "node-version=$node_version" >> "$GITHUB_OUTPUT"
+        echo "node-version-file=$node_version_file" >> "$GITHUB_OUTPUT"
+        echo "npm-version=$npm_version" >> "$GITHUB_OUTPUT"
+
     - name: Setup Node.js
       uses: actions/setup-node@v7
       with:
-        node-version: lts/*
+        node-version: ${{ steps.resolve-versions.outputs.node-version }}
+        node-version-file: ${{ steps.resolve-versions.outputs.node-version-file }}
 
-    - name: Upgrade npm for OIDC publishing
-      if: ${{ inputs.publish-mode == 'oidc' }}
-      run: |
-        npm install -g "npm@>=11.5.1"
+    - name: Set npm version
       shell: bash
+      env:
+        RESOLVED_NPM_VERSION: ${{ steps.resolve-versions.outputs.npm-version }}
+        PUBLISH_MODE: ${{ inputs.publish-mode }}
+      run: |
+        target="$RESOLVED_NPM_VERSION"
+        if [ "$PUBLISH_MODE" = "oidc" ]; then
+          # npm Trusted Publishing (OIDC) requires npm >= 11.5.1
+          min="11.5.1"
+          if [ -z "$target" ]; then
+            target=">=${min}"
+          else
+            core="$(printf '%s' "$target" | grep -oE '[0-9]+(\.[0-9]+){0,2}' | head -n1 || true)"
+            if [ -n "$core" ]; then
+              lowest="$(printf '%s\n%s\n' "$min" "$core" | sort -V | head -n1)"
+              if [ "$lowest" = "$core" ] && [ "$core" != "$min" ]; then
+                echo "::warning::Resolved npm ${target} is below the ${min} required for OIDC publishing; using >=${min} instead"
+                target=">=${min}"
+              fi
+            fi
+          fi
+        fi
+        if [ -n "$target" ]; then
+          npm install -g "npm@${target}"
+        fi
+        npm -v
 
     - name: Install ngrok
       if: ${{ github.event_name == 'pull_request' && inputs.ngrok-token  }}
